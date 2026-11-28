@@ -2,8 +2,11 @@ package circuitbreaker
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +24,16 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 )
+
+// gRPC status codes, see https://github.com/googleapis/googleapis/blob/master/google/rpc/code.proto
+const (
+	grpcStatusOK       = 0
+	grpcStatusCanceled = 1
+)
+
+// grpcStatusHeader is the header (or trailer) carrying the final gRPC status.
+// gRPC over HTTP/2 sends it in the trailers, after the response body is done.
+const grpcStatusHeader = "Grpc-Status"
 
 var clientBuildContext atomic.Pointer[client.BuildContext]
 
@@ -150,6 +163,275 @@ func deniedRequestIncr(req *http.Request) {
 	}
 }
 
+// outcome is the final settlement of a single proxied call. The breaker is
+// only fed by the real ending of the call, never by the interim response
+// headers (a gRPC call always arrives with HTTP 200 headers first, while its
+// actual status is only known from the trailing grpc-status).
+type outcome int
+
+const (
+	// outcomeSuccess: the call completed and the configured assertions accept it.
+	outcomeSuccess outcome = iota
+	// outcomeFailure: the call completed with an upstream business/transport failure.
+	outcomeFailure
+	// outcomeIncomplete: the upstream went away before producing a final gRPC
+	// status. It is a recognizable incomplete response rather than a confirmed
+	// upstream business failure.
+	outcomeIncomplete
+	// outcomeCanceled: the caller gave up on the call. Client cancellation must
+	// not be counted as an upstream failure.
+	outcomeCanceled
+)
+
+// isGRPCRequest reports whether the request targets a gRPC endpoint. The
+// endpoint protocol comes from the request-scoped options installed by the
+// proxy; the content type covers plain gRPC clients that speak
+// application/grpc[+proto|+json].
+func isGRPCRequest(req *http.Request) bool {
+	if ep, ok := middleware.EndpointFromContext(req.Context()); ok && ep.Protocol == config.Protocol_GRPC {
+		return true
+	}
+	return hasGRPCContentType(req.Header.Get("Content-Type"))
+}
+
+func hasGRPCContentType(contentType string) bool {
+	// application/grpc, application/grpc+proto, application/grpc+json,
+	// application/grpc-web+proto, application/grpc;charset=... ...
+	if len(contentType) < len("application/grpc") {
+		return false
+	}
+	if contentType[:len("application/grpc")] != "application/grpc" {
+		return false
+	}
+	rest := contentType[len("application/grpc"):]
+	return rest == "" || rest[0] == '+' || rest[0] == ';' || rest[0] == '-'
+}
+
+// extractGRPCStatus reads the final gRPC status. The canonical location is the
+// response trailers (available once the body has been fully read), but some
+// paths surface it in the headers (gRPC-Web, transcoded responses, immediate
+// errors). Returns ok=false when no parseable final status is present.
+func extractGRPCStatus(resp *http.Response) (code int, ok bool) {
+	raw := resp.Trailer.Get(grpcStatusHeader)
+	if raw == "" {
+		raw = resp.Header.Get(grpcStatusHeader)
+	}
+	if raw == "" {
+		return 0, false
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, false
+	}
+	return parsed, true
+}
+
+// isClientCancellation reports whether err represents the caller abandoning the
+// call rather than the upstream failing to serve it.
+func isClientCancellation(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	return errors.Is(err, http.ErrAbortHandler)
+}
+
+const (
+	// outcomePending marks a call whose real ending has not been observed yet.
+	outcomePending uint32 = 0xFFFFFFFF
+)
+
+// settle feeds the final outcome of one call into the breaker exactly once.
+// Client cancellation and incomplete responses without a final gRPC status do
+// not move the breaker's success/failure accounting; everything else does.
+func settle(breaker circuitbreaker.CircuitBreaker, result *atomic.Uint32, oc outcome) {
+	if !result.CompareAndSwap(outcomePending, uint32(oc)) {
+		// the call has already been settled; a single call must be counted once.
+		return
+	}
+	switch oc {
+	case outcomeSuccess:
+		breaker.MarkSuccess()
+	case outcomeFailure:
+		breaker.MarkFailed()
+	default:
+		// incomplete response and client cancellation: do not skew the breaker.
+	}
+}
+
+// settlingBody wraps the upstream response body so that the breaker is settled
+// against the call's real ending: after the body is drained (and gRPC trailers
+// are therefore available), on a mid-stream upstream disconnect, or on close.
+// The wrapped body preserves every byte and the original Close behavior, so an
+// in-flight response that has already started keeps its own result regardless
+// of how the breaker state flips for later calls. It also transparently
+// forwards the CloseNotify channel used by stream-aware middlewares.
+type settlingBody struct {
+	resp       *http.Response
+	req        *http.Request
+	body       io.ReadCloser
+	breaker    circuitbreaker.CircuitBreaker
+	conditions []condition.Condition
+	result     *atomic.Uint32
+
+	notify     chan bool
+	notifyOnce sync.Once
+	closeOnce  sync.Once
+}
+
+func newSettlingBody(resp *http.Response, req *http.Request, breaker circuitbreaker.CircuitBreaker, conditions []condition.Condition, result *atomic.Uint32) *settlingBody {
+	return &settlingBody{
+		resp:       resp,
+		req:        req,
+		body:       resp.Body,
+		breaker:    breaker,
+		conditions: conditions,
+		result:     result,
+	}
+}
+
+var _ middleware.StreamBody = (*settlingBody)(nil)
+
+// CloseNotify forwards the underlying body's close notification when it is
+// stream-aware; otherwise it synthesizes one that fires on Close. This keeps
+// the wrapped body satisfying middleware.StreamBody.
+func (b *settlingBody) CloseNotify() <-chan bool {
+	if sb, ok := b.body.(middleware.StreamBody); ok {
+		return sb.CloseNotify()
+	}
+	b.notifyOnce.Do(func() {
+		b.notify = make(chan bool)
+	})
+	return b.notify
+}
+
+func (b *settlingBody) Read(p []byte) (int, error) {
+	n, err := b.body.Read(p)
+	if err == nil {
+		return n, nil
+	}
+	// EOF means the body finished normally (gRPC trailers are now populated).
+	// Any other read error means the upstream disconnected mid-response.
+	if errors.Is(err, io.EOF) {
+		b.settleOnEnd(nil)
+	} else {
+		b.settleOnEnd(err)
+	}
+	return n, err
+}
+
+func (b *settlingBody) Close() error {
+	err := b.body.Close()
+	// Guarantee settlement even if the caller stops reading before the end.
+	b.settleOnEnd(nil)
+	b.closeOnce.Do(func() {
+		if b.notify != nil {
+			close(b.notify)
+		}
+	})
+	return err
+}
+
+// settleOnEnd resolves the final outcome from the fully observed response and
+// settles the breaker at most once.
+func (b *settlingBody) settleOnEnd(readErr error) {
+	oc := b.judgeOutcome(readErr)
+	settle(b.breaker, b.result, oc)
+}
+
+func (b *settlingBody) judgeOutcome(readErr error) outcome {
+	// The caller abandoned the call while the response was still in flight.
+	if isClientCancellation(b.req.Context().Err()) || isClientCancellation(readErr) {
+		return outcomeCanceled
+	}
+	if code, ok := extractGRPCStatus(b.resp); ok {
+		if code == grpcStatusCanceled {
+			// gRPC-level cancellation is initiated by the caller, not the upstream.
+			return outcomeCanceled
+		}
+		if code != grpcStatusOK {
+			return outcomeFailure
+		}
+		// Final gRPC status is OK; configured assertions still get a say.
+		if isSuccessResponse(b.conditions, b.resp) {
+			return outcomeSuccess
+		}
+		return outcomeFailure
+	}
+	// No final gRPC status was ever received.
+	if readErr != nil {
+		// The upstream disconnected before completing the response.
+		return outcomeIncomplete
+	}
+	if b.resp.StatusCode != http.StatusOK {
+		// A complete non-200 response (e.g. an intermediary 503) without a
+		// gRPC status is an upstream failure the breaker should react to.
+		return outcomeFailure
+	}
+	// The body ended cleanly with HTTP 200 yet carries no grpc-status: an
+	// unrecognizable incomplete gRPC response.
+	return outcomeIncomplete
+}
+
+// breakerMiddleware holds the per-middleware-config dependencies and contains
+// the settlement logic shared by every request flowing through the breaker.
+type breakerMiddleware struct {
+	breaker        circuitbreaker.CircuitBreaker
+	onBreakHandler http.RoundTripper
+	conditions     []condition.Condition
+}
+
+// roundTrip runs one call through the breaker. The breaker is only settled
+// against the call's real ending: immediately for plain HTTP, and once the gRPC
+// body/trailers have been observed for gRPC.
+func (m *breakerMiddleware) roundTrip(next http.RoundTripper, req *http.Request) (*http.Response, error) {
+	if err := m.breaker.Allow(); err != nil {
+		// rejected
+		// NOTE: when client reject requests locally,
+		// continue add counter let the drop ratio higher.
+		m.breaker.MarkFailed()
+		deniedRequestIncr(req)
+		return m.onBreakHandler.RoundTrip(req)
+	}
+
+	result := &atomic.Uint32{}
+	result.Store(outcomePending)
+
+	resp, err := next.RoundTrip(req)
+	if err != nil {
+		// The call never produced a response. Client cancellation is not an
+		// upstream failure; anything else is a transport-level failure.
+		if isClientCancellation(err) || isClientCancellation(req.Context().Err()) {
+			settle(m.breaker, result, outcomeCanceled)
+		} else {
+			settle(m.breaker, result, outcomeFailure)
+		}
+		return nil, err
+	}
+
+	if !isGRPCRequest(req) {
+		// Plain HTTP: the response headers already carry the final status.
+		if isSuccessResponse(m.conditions, resp) {
+			settle(m.breaker, result, outcomeSuccess)
+		} else {
+			settle(m.breaker, result, outcomeFailure)
+		}
+		return resp, nil
+	}
+
+	// gRPC: the headers seen now are almost always HTTP 200 while the real
+	// status arrives in the trailers after the body. Defer settlement until
+	// the call's real ending is observable.
+	if resp.Body == nil {
+		settle(m.breaker, result, outcomeIncomplete)
+		return resp, nil
+	}
+	resp.Body = newSettlingBody(resp, req, m.breaker, m.conditions, result)
+	return resp, nil
+}
+
 func New(factory client.Factory) middleware.FactoryV2 {
 	return func(c *config.Middleware) (middleware.MiddlewareV2, error) {
 		options := &v1.CircuitBreaker{}
@@ -167,28 +449,15 @@ func New(factory client.Factory) middleware.FactoryV2 {
 		if err != nil {
 			return nil, err
 		}
+		bm := &breakerMiddleware{
+			breaker:        breaker,
+			onBreakHandler: onBreakHandler,
+			conditions:     assertCondtions,
+		}
 
 		return middleware.NewWithCloser(func(next http.RoundTripper) http.RoundTripper {
 			return middleware.RoundTripperFunc(func(req *http.Request) (*http.Response, error) {
-				if err := breaker.Allow(); err != nil {
-					// rejected
-					// NOTE: when client reject requests locally,
-					// continue add counter let the drop ratio higher.
-					breaker.MarkFailed()
-					deniedRequestIncr(req)
-					return onBreakHandler.RoundTrip(req)
-				}
-				resp, err := next.RoundTrip(req)
-				if err != nil {
-					breaker.MarkFailed()
-					return nil, err
-				}
-				if !isSuccessResponse(assertCondtions, resp) {
-					breaker.MarkFailed()
-					return resp, nil
-				}
-				breaker.MarkSuccess()
-				return resp, nil
+				return bm.roundTrip(next, req)
 			})
 		}, closer), nil
 	}
